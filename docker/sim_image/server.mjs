@@ -28,7 +28,7 @@
 
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { writeFile, rm, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -113,14 +113,72 @@ function resolveTarget(target) {
   return target;
 }
 
+const ADMIN_TOKEN = process.env.EMBEDGYM_CLOUD_TOKEN ?? '';
+// Active agent sessions registered by run_agent.py over host loopback:
+// run_id -> { task, target, allowActions }. When any session is registered,
+// /run enforces that the request's run_id, task, target, and action usage
+// match the server-side policy rather than trusting container env vars.
+const sessions = new Map();
+
+function requireAdminToken(req) {
+  if (!ADMIN_TOKEN) {
+    throw Object.assign(new Error('admin token not configured on sim server'), { status: 503 });
+  }
+  const provided = req.headers['x-embedgym-admin-token'];
+  if (typeof provided !== 'string') {
+    throw Object.assign(new Error('unauthorized'), { status: 401 });
+  }
+  const a = Buffer.from(provided);
+  const b = Buffer.from(ADMIN_TOKEN);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    throw Object.assign(new Error('unauthorized'), { status: 401 });
+  }
+}
+
+async function readJsonBody(req) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 16384) throw Object.assign(new Error('session payload too large'), { status: 413 });
+    chunks.push(chunk);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw Object.assign(new Error('invalid JSON body'), { status: 400 });
+  }
+}
+
+function enforceSessionPolicy(runId, taskName, target, actions) {
+  if (sessions.size === 0) return;
+  if (!runId || !sessions.has(runId)) {
+    throw Object.assign(new Error('unregistered X-EmbedGym-Run-Id'), { status: 403 });
+  }
+  const policy = sessions.get(runId);
+  if (policy.task !== taskName || policy.target !== target) {
+    throw Object.assign(
+      new Error(`run ${runId} is scoped to ${policy.task}/${policy.target}`),
+      { status: 403 },
+    );
+  }
+  if (!policy.allowActions && actions !== null) {
+    throw Object.assign(
+      new Error('X-EmbedGym-Actions is disabled for this run (--serial-only)'),
+      { status: 403 },
+    );
+  }
+}
+
 function resolveTask(name, target) {
   if (!name) throw Object.assign(new Error('missing X-EmbedGym-Task header'), { status: 400 });
   if (!/^[a-z0-9_]+$/.test(name)) {
     throw Object.assign(new Error(`bad task name: ${JSON.stringify(name)}`), { status: 400 });
   }
-  const jsonl = path.join(TESTBENCH, 'tasks', name, 'test.jsonl');
+  const rootJsonl = path.join(TESTBENCH, 'tasks', name, 'test.jsonl');
+  const targetJsonl = path.join(TESTBENCH, 'tasks', name, target, 'test.jsonl');
   const circuit = path.join(TESTBENCH, 'tasks', name, target, 'circuit.ts');
-  if (!existsSync(jsonl) || !existsSync(circuit)) {
+  if ((!existsSync(rootJsonl) && !existsSync(targetJsonl)) || !existsSync(circuit)) {
     throw Object.assign(new Error(`task ${name} is not ported for ${target}`), { status: 400 });
   }
   return `tasks/${name}`;
@@ -203,6 +261,7 @@ async function handleRun(req, res, log) {
   const runMs = resolveRunMs(req.headers['x-embedgym-run-ms']);
   log.run_ms = runMs;
   const actions = resolveActions(req.headers['x-embedgym-actions']);
+  enforceSessionPolicy(log.run_id, req.headers['x-embedgym-task'], target, actions);
   log.action_bytes = actions === null ? null : Buffer.byteLength(actions);
   const body = await readBody(req);
   if (!body.length) throw Object.assign(new Error('empty request body (expected firmware)'), { status: 400 });
@@ -286,6 +345,41 @@ const server = createServer({ maxHeaderSize: 65536 }, (req, res) => {
   if (route === 'GET /healthz') {
     handleHealthz(res).catch((err) => {
       res.writeHead(500, { 'content-type': 'text/plain' });
+      res.end(`${err.message}\n`);
+    });
+    return;
+  }
+  if (route === 'POST /session') {
+    (async () => {
+      requireAdminToken(req);
+      const body = await readJsonBody(req);
+      const runId = resolveRunId(body.run_id);
+      if (!runId) throw Object.assign(new Error('missing run_id'), { status: 400 });
+      const target = resolveTarget(body.target);
+      resolveTask(body.task, target);
+      if (typeof body.allow_actions !== 'boolean') {
+        throw Object.assign(new Error('allow_actions must be a boolean'), { status: 400 });
+      }
+      sessions.set(runId, { task: body.task, target, allowActions: body.allow_actions });
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('ok\n');
+    })().catch((err) => {
+      res.writeHead(err.status ?? 500, { 'content-type': 'text/plain' });
+      res.end(`${err.message}\n`);
+    });
+    return;
+  }
+  if (route === 'DELETE /session') {
+    (async () => {
+      requireAdminToken(req);
+      const body = await readJsonBody(req);
+      const runId = resolveRunId(body.run_id);
+      if (!runId) throw Object.assign(new Error('missing run_id'), { status: 400 });
+      sessions.delete(runId);
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('ok\n');
+    })().catch((err) => {
+      res.writeHead(err.status ?? 500, { 'content-type': 'text/plain' });
       res.end(`${err.message}\n`);
     });
     return;

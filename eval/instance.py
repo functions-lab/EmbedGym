@@ -34,4 +34,5 @@ SIM_CONTAINER = f"embedgym-sim{name_suffix(INSTANCE)}"
 SIM_NETWORK = f"embedgym-bench{name_suffix(INSTANCE)}"
 CLOUD_CONTAINER = f"esp_cloud{name_suffix(INSTANCE)}"
 AGENT_NETWORK = f"esp_agent_net{name_suffix(INSTANCE)}"
+SIM_HOST_PORT = 8080 + port_offset(INSTANCE)
 CLOUD_HOST_PORT = 9001 + port_offset(INSTANCE)

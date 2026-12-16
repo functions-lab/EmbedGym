@@ -36,7 +36,7 @@ from pathlib import Path
 
 import yaml
 
-from instance import AGENT_NETWORK, CLOUD_CONTAINER, CLOUD_HOST_PORT, INSTANCE, SIM_CONTAINER, SIM_NETWORK
+from instance import AGENT_NETWORK, CLOUD_CONTAINER, CLOUD_HOST_PORT, INSTANCE, SIM_CONTAINER, SIM_HOST_PORT, SIM_NETWORK
 from models import extra_body, model_settings
 from run_record import (
     RunStatus,
@@ -61,6 +61,7 @@ DEFAULT_MODEL = "openrouter/openai/gpt-6-luna"
 # The sim container the agent's `embedgym-run` talks to under --sim-access. It is
 # reached by container name over the shared network, never by published port.
 SIM_URL = f"http://{SIM_CONTAINER}:8080"
+SIM_ADMIN_URL = f"http://127.0.0.1:{SIM_HOST_PORT}"
 # Covers the server's harness_procs.sh stop: 10 s for SIGTERM, 10 s more after SIGKILL.
 SIM_RUN_STOP_WAIT_S = 60
 
@@ -160,10 +161,10 @@ def require_container(container: str, network: str) -> None:
         raise SystemExit(f"container {container!r} is not on the {network!r} network — {start}")
 
 
-def cloud_token() -> str:
-    """The control API token, which sim.sh up puts in esp_cloud's environment."""
+def container_env_token(container: str) -> str:
+    """Read EMBEDGYM_CLOUD_TOKEN from a running stack container's environment."""
     proc = subprocess.run(
-        ["docker", "inspect", "-f", "{{json .Config.Env}}", CLOUD_CONTAINER],
+        ["docker", "inspect", "-f", "{{json .Config.Env}}", container],
         check=True,
         capture_output=True,
         text=True,
@@ -172,7 +173,29 @@ def cloud_token() -> str:
         key, _, value = entry.partition("=")
         if key == "EMBEDGYM_CLOUD_TOKEN":
             return value
-    raise SystemExit(f"{CLOUD_CONTAINER!r} has no EMBEDGYM_CLOUD_TOKEN in its environment")
+    raise SystemExit(f"{container!r} has no EMBEDGYM_CLOUD_TOKEN in its environment")
+
+
+def cloud_token() -> str:
+    """The control API token, which sim.sh up puts in esp_cloud's environment."""
+    return container_env_token(CLOUD_CONTAINER)
+
+
+def sim_session(method: str, payload: dict) -> None:
+    """Register or revoke an agent's server-side /run policy on the sim container."""
+    request = urllib.request.Request(
+        f"{SIM_ADMIN_URL}/session",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json", "X-EmbedGym-Admin-Token": container_env_token(SIM_CONTAINER)},
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            status = response.status
+    except urllib.error.HTTPError as e:
+        raise SystemExit(f"{SIM_CONTAINER} {method} /session: HTTP {e.code}: {e.read().decode()}")
+    if status != 200:
+        raise SystemExit(f"{SIM_CONTAINER} {method} /session: HTTP {status}")
 
 
 def cloud_network(action: str, container_id: str) -> None:
@@ -460,10 +483,22 @@ def run_task(name: str, json_path: Path, config: dict, args, status: RunStatus, 
         require_container(CLOUD_CONTAINER, AGENT_NETWORK)
     env = DockerEnvironment(**env_config)
     on_cloud = False
+    sim_registered = False
     anon = AnonSampler(env.container_id)
     status.hooks.append(anon.sample)
     try:
         status.update(env_container=container_name(env.container_id))
+        if args.sim_access:
+            sim_session(
+                "POST",
+                {
+                    "run_id": status.fields["run_id"],
+                    "task": name,
+                    "target": args.target,
+                    "allow_actions": not args.serial_only,
+                },
+            )
+            sim_registered = True
         if uses_esp_cloud(task):
             cloud_network("connect", env.container_id)
             on_cloud = True
@@ -504,7 +539,11 @@ def run_task(name: str, json_path: Path, config: dict, args, status: RunStatus, 
         finally:
             subprocess.run(["docker", "rm", "-f", env.container_id], check=True, capture_output=True, text=True)
             if args.sim_access:
-                wait_for_sim_idle()
+                try:
+                    wait_for_sim_idle()
+                finally:
+                    if sim_registered:
+                        sim_session("DELETE", {"run_id": status.fields["run_id"]})
     status.raise_heartbeat_error()
 
     wall_clock_s = time.monotonic() - clock - replay_s + (prior["stats"]["wall_clock_s"] if prior else 0)
