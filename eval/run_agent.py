@@ -36,7 +36,7 @@ from pathlib import Path
 
 import yaml
 
-from instance import AGENT_NETWORK, CLOUD_CONTAINER, CLOUD_HOST_PORT, INSTANCE, SIM_CONTAINER, SIM_NETWORK
+from instance import AGENT_NETWORK, CLOUD_CONTAINER, CLOUD_HOST_PORT, INSTANCE, SIM_CONTAINER, SIM_HOST_PORT, SIM_NETWORK
 from models import extra_body, model_settings
 from run_record import (
     RunStatus,
@@ -61,6 +61,7 @@ DEFAULT_MODEL = "openrouter/openai/gpt-6-luna"
 # The sim container the agent's `embedgym-run` talks to under --sim-access. It is
 # reached by container name over the shared network, never by published port.
 SIM_URL = f"http://{SIM_CONTAINER}:8080"
+SIM_CONTROL_URL = f"http://127.0.0.1:{SIM_HOST_PORT}"
 # Covers the server's harness_procs.sh stop: 10 s for SIGTERM, 10 s more after SIGKILL.
 SIM_RUN_STOP_WAIT_S = 60
 
@@ -182,6 +183,40 @@ def cloud_network(action: str, container_id: str) -> None:
         capture_output=True,
         text=True,
     )
+
+
+def create_sim_session(run_id: str, task: str, target: str, allow_actions: bool) -> str:
+    """Register an ephemeral sim capability session so the sim server enforces task, target, and serial-only."""
+    request = urllib.request.Request(
+        f"{SIM_CONTROL_URL}/session",
+        data=json.dumps({
+            "run_id": run_id,
+            "task": task,
+            "target": target,
+            "allow_actions": allow_actions,
+        }).encode(),
+        headers={"Content-Type": "application/json", "X-EmbedGym-Token": cloud_token()},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)["token"]
+    except urllib.error.HTTPError as e:
+        raise SystemExit(f"{SIM_CONTAINER} /session: HTTP {e.code}: {e.read().decode()}")
+
+
+def revoke_sim_session(token: str) -> None:
+    request = urllib.request.Request(
+        f"{SIM_CONTROL_URL}/session/revoke",
+        data=json.dumps({"token": token}).encode(),
+        headers={"Content-Type": "application/json", "X-EmbedGym-Token": cloud_token()},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30):
+            pass
+    except Exception:
+        pass
 
 
 def load_cloud(task_dir: str, target: str) -> None:
@@ -428,7 +463,11 @@ def run_task(name: str, json_path: Path, config: dict, args, status: RunStatus, 
     env_config = dict(config.get("environment", {}))
     env_config["image"] = target_config(args.target)["env_image"]
     env_config["timeout"] = target_config(args.target)["command_timeout_s"]
+    sim_session_token: str | None = None
     if args.sim_access:
+        sim_session_token = create_sim_session(
+            status.fields["run_id"], name, args.target, allow_actions=not args.serial_only
+        )
         # New list/dict objects — the nested values come from the parsed yaml and
         # are shared across every task in a --all batch, so mutating them would
         # append the same flags again on each iteration.
@@ -436,10 +475,8 @@ def run_task(name: str, json_path: Path, config: dict, args, status: RunStatus, 
         env_config["env"] = {
             **env_config.get("env", {}),
             "EMBEDGYM_SIM_URL": SIM_URL,
-            "EMBEDGYM_TASK": name,
-            "EMBEDGYM_TARGET": args.target,
+            "EMBEDGYM_SIM_TOKEN": sim_session_token,
             "EMBEDGYM_ARTIFACT": f"/solution/{artifact}",
-            "EMBEDGYM_RUN_ID": status.fields["run_id"],
             "EMBEDGYM_ACTIONS": "0" if args.serial_only else "1",
         }
     agent_config = dict(config.get("agent", {}))
@@ -502,6 +539,8 @@ def run_task(name: str, json_path: Path, config: dict, args, status: RunStatus, 
             if on_cloud:
                 cloud_network("disconnect", env.container_id)
         finally:
+            if sim_session_token is not None:
+                revoke_sim_session(sim_session_token)
             subprocess.run(["docker", "rm", "-f", env.container_id], check=True, capture_output=True, text=True)
             if args.sim_access:
                 wait_for_sim_idle()

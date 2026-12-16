@@ -34,6 +34,7 @@ import { writeFile, rm, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { resolveActions, resolveRunMs } from './run_options.mjs';
+import { SessionStore, verifyControlToken } from './session_store.mjs';
 
 const TESTBENCH = '/embedgym';
 const PORT = 8080;
@@ -56,6 +57,11 @@ const HARNESS_PROCS = path.join(TESTBENCH, 'docker', 'sim_image', 'harness_procs
 const TARGETS = JSON.parse(
   readFileSync(path.join(TESTBENCH, 'harness', 'targets.json'), 'utf8'),
 );
+
+const CONTROL_TOKEN = process.env.EMBEDGYM_CLOUD_TOKEN ?? '';
+const REQUIRE_SESSION = Boolean(CONTROL_TOKEN);
+const MAX_CONTROL_BYTES = 16 * 1024;
+const sessions = new SessionStore();
 
 const PENDING_FILE = '/tmp/embedgym-pending-runs';
 let pending = 0;
@@ -189,17 +195,63 @@ function runSerial(taskRelPath, target, firmwarePath, actionsPath, runMs, signal
   });
 }
 
+async function readJsonBody(req) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > MAX_CONTROL_BYTES) {
+      throw Object.assign(new Error('control request body too large'), { status: 413 });
+    }
+    chunks.push(chunk);
+  }
+  try {
+    const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('expected JSON object');
+    }
+    return parsed;
+  } catch (err) {
+    throw Object.assign(new Error(`invalid JSON body: ${err.message}`), { status: 400 });
+  }
+}
+
+async function handleCreateSession(req, res) {
+  verifyControlToken(req.headers['x-embedgym-token'], CONTROL_TOKEN);
+  const body = await readJsonBody(req);
+  const runId = resolveRunId(body.run_id);
+  const target = resolveTarget(body.target);
+  resolveTask(body.task, target);
+  const created = sessions.create({
+    run_id: runId,
+    task: body.task,
+    target,
+    allow_actions: body.allow_actions,
+  });
+  res.writeHead(200, { 'content-type': 'application/json' });
+  res.end(JSON.stringify(created));
+}
+
+async function handleRevokeSession(req, res) {
+  verifyControlToken(req.headers['x-embedgym-token'], CONTROL_TOKEN);
+  const body = await readJsonBody(req);
+  const revoked = sessions.revoke(body.token);
+  res.writeHead(200, { 'content-type': 'application/json' });
+  res.end(JSON.stringify({ revoked }));
+}
+
 async function handleRun(req, res, log) {
   const disconnect = new AbortController();
   res.on('close', () => {
     if (!res.writableFinished) disconnect.abort();
   });
-  log.run_id = resolveRunId(req.headers['x-embedgym-run-id']);
-  log.task = req.headers['x-embedgym-task'] ?? null;
-  log.target = req.headers['x-embedgym-target'] ?? null;
+  const auth = sessions.authorizeRun(req.headers, { requireSession: REQUIRE_SESSION });
+  log.run_id = resolveRunId(auth.run_id ?? undefined);
+  log.task = auth.task ?? null;
+  log.target = auth.target ?? null;
   requireCleanState();
-  const target = resolveTarget(req.headers['x-embedgym-target']);
-  const taskRelPath = resolveTask(req.headers['x-embedgym-task'], target);
+  const target = resolveTarget(auth.target);
+  const taskRelPath = resolveTask(auth.task, target);
   const runMs = resolveRunMs(req.headers['x-embedgym-run-ms']);
   log.run_ms = runMs;
   const actions = resolveActions(req.headers['x-embedgym-actions']);
@@ -286,6 +338,20 @@ const server = createServer({ maxHeaderSize: 65536 }, (req, res) => {
   if (route === 'GET /healthz') {
     handleHealthz(res).catch((err) => {
       res.writeHead(500, { 'content-type': 'text/plain' });
+      res.end(`${err.message}\n`);
+    });
+    return;
+  }
+  if (route === 'POST /session') {
+    handleCreateSession(req, res).catch((err) => {
+      res.writeHead(err.status ?? 500, { 'content-type': 'text/plain' });
+      res.end(`${err.message}\n`);
+    });
+    return;
+  }
+  if (route === 'POST /session/revoke') {
+    handleRevokeSession(req, res).catch((err) => {
+      res.writeHead(err.status ?? 500, { 'content-type': 'text/plain' });
       res.end(`${err.message}\n`);
     });
     return;

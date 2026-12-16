@@ -50,6 +50,19 @@ test('embedgym-run preserves its banner and forwards the requested duration, art
     assert.equal(serialOnly.status, 0, serialOnly.stderr);
     assert.ok(!serialOnly.stdout.includes('X-EmbedGym-Actions'));
 
+    const sessionEnv = {
+      PATH: env.PATH,
+      EMBEDGYM_SIM_URL: 'http://sim:8080',
+      EMBEDGYM_SIM_TOKEN: 'ephemeral-session-token',
+      EMBEDGYM_ARTIFACT: artifact,
+      EMBEDGYM_ACTIONS: '1',
+    };
+    const withSession = spawnSync('sh', [embedgymRun], { env: sessionEnv, encoding: 'utf8' });
+    assert.equal(withSession.status, 0, withSession.stderr);
+    assert.ok(withSession.stdout.split('\n').includes('X-EmbedGym-Session: ephemeral-session-token'));
+    assert.ok(!withSession.stdout.includes('X-EmbedGym-Task:'));
+    assert.ok(!withSession.stdout.includes('X-EmbedGym-Target:'));
+
     const badSwitch = spawnSync('sh', [embedgymRun], { env: { ...env, EMBEDGYM_ACTIONS: 'yes' }, encoding: 'utf8' });
     assert.equal(badSwitch.status, 2);
     assert.ok(!badSwitch.stdout.includes('http://sim:8080'));

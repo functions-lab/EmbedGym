@@ -205,7 +205,7 @@ agent:
 environment:
   cwd: /solution
   interpreter: ["bash", "-c"]
-  run_args: ["--rm"]
+  run_args: ["--rm", "--memory=4g", "--cpus=2", "--pids-limit=256"]
   container_timeout: "2h"
   env:
     PAGER: cat

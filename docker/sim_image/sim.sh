@@ -97,7 +97,7 @@ case "$1" in
     # and esp_cloud's peer reaches the backend gateway at $CONTAINER:8001.
     docker run -d \
       --name "$CONTAINER" \
-      --network "$NETWORK" \
+      --network "$CLOUD_NETWORK" \
       --shm-size=1g \
       -p 127.0.0.1:$SIM_HOST_PORT:8080 \
       -p 127.0.0.1:$BACKEND_HOST_PORT:8001 \
@@ -111,7 +111,9 @@ case "$1" in
       --mount type=bind,src="$REPO/docker/sim_image",dst=/embedgym/docker/sim_image,readonly \
       --mount type=bind,src="$REPO/velxio/backend/app",dst=/app/app,readonly \
       "$IMAGE" >/dev/null
-    docker network connect "$CLOUD_NETWORK" "$CONTAINER"
+    # Attach the agent-facing network second (eth1) so backend_proxy.mjs only
+    # binds port 8001 on loopback and $CLOUD_NETWORK (eth0), never $SIM_NETWORK.
+    docker network connect "$NETWORK" "$CONTAINER"
 
     wait_for_healthz
     echo "$CONTAINER up (http://127.0.0.1:$SIM_HOST_PORT)"
